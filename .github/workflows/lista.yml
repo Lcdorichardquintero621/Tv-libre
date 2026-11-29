@@ -1,0 +1,130 @@
+name: Lista de canales
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 7 * * 1'
+permissions:
+  contents: write
+jobs:
+  lista:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Preparar
+        run: |
+          pip install openpyxl
+          mkdir -p guia-data
+          git clone --depth 1 -b epg-data "https://github.com/${{ github.repository }}.git" guia-repo || echo "Aún no hay rama epg-data"
+          cp guia-repo/*.json guia-data/ 2>/dev/null || true
+      - name: Armar el Excel
+        shell: python
+        run: |
+          import os, re, urllib.request
+          from openpyxl import Workbook
+          from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+          from openpyxl.worksheet.datavalidation import DataValidation
+          from openpyxl.formatting.rule import FormulaRule
+
+          BASE = "https://iptv-org.github.io/iptv"
+          PAISES = {"ve":"Venezuela","ec":"Ecuador","pe":"Perú","co":"Colombia","mx":"México","ar":"Argentina",
+            "cl":"Chile","bo":"Bolivia","py":"Paraguay","uy":"Uruguay","cr":"Costa Rica","pa":"Panamá",
+            "gt":"Guatemala","hn":"Honduras","ni":"Nicaragua","sv":"El Salvador","do":"República Dominicana",
+            "cu":"Cuba","pr":"Puerto Rico","es":"España","us":"Estados Unidos","br":"Brasil","uk":"Reino Unido",
+            "fr":"Francia","de":"Alemania","it":"Italia","pt":"Portugal","gq":"Guinea Ecuatorial","eh":"Sahara Occidental"}
+          CATS = {"animation":"Animación","auto":"Autos","business":"Negocios","classic":"Clásicos","comedy":"Comedia",
+            "cooking":"Cocina","culture":"Cultura","documentary":"Documentales","education":"Educación",
+            "entertainment":"Entretenimiento","family":"Familiar","general":"General","interactive":"Interactivo",
+            "kids":"Infantil","legislative":"Legislativo","lifestyle":"Estilo de vida","movies":"Películas",
+            "music":"Música","news":"Noticias","outdoor":"Aire libre","public":"Público","relax":"Relax",
+            "religious":"Religioso","science":"Ciencia","series":"Series","shop":"Compras","sports":"Deportes",
+            "travel":"Viajes","weather":"Clima","xxx":"Adulto"}
+          NO_ES = {"us"}  # países de la lista donde no se asume español
+
+          def get(u):
+              req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+              return urllib.request.urlopen(req, timeout=90).read().decode("utf-8", "replace")
+
+          def parse(text):
+              out = []; cur = None
+              for raw in text.splitlines():
+                  line = raw.strip()
+                  if line.startswith("#EXTINF"):
+                      a = lambda k: (re.search(k + r'="([^"]*)"', line) or [None, ""])[1]
+                      cur = {"name": line.rsplit(",", 1)[-1].strip(), "group": a("group-title"),
+                             "logo": a("tvg-logo"), "id": a("tvg-id")}
+                  elif line and not line.startswith("#") and cur:
+                      cur["url"] = line; out.append(cur); cur = None
+              return out
+
+          def safe(i): return re.sub(r"[^A-Za-z0-9._-]", "_", i.split("@")[0])
+
+          # Canales que tienen guía de programación (los publica la tarea "Guia")
+          guia = set()
+          if os.path.isdir("guia-data"):
+              guia = {f[:-5] for f in os.listdir("guia-data") if f.endswith(".json")}
+
+          spa = parse(get(BASE + "/languages/spa.m3u"))
+          spa_urls = {c["url"] for c in spa}
+          filas = []; vistos = set()
+          def agregar(c, cc_archivo):
+              if c["url"] in vistos: return
+              vistos.add(c["url"])
+              m = re.search(r"\.([a-z]{2})(@.*)?$", c["id"].lower())
+              cc = cc_archivo or (m.group(1) if m else "")
+              es = "Sí" if (c["url"] in spa_urls or (cc and cc not in NO_ES and cc in PAISES and cc_archivo)) else "No"
+              cats = [CATS.get(x.strip().lower(), x.strip()) for x in c["group"].split(";") if x.strip() and x.strip().lower() != "undefined"]
+              prog = "Sí" if c["id"] and safe(c["id"]) in guia else "No"
+              filas.append([c["name"], PAISES.get(cc, cc.upper()), ", ".join(cats), es, prog, "", c["logo"], c["url"]])
+          for c in spa: agregar(c, "")
+          for cc in [k for k in PAISES if k in ("ve","ec","pe","co","mx","ar","cl","bo","py","uy","cr","pa","gt","hn","ni","sv","do","cu","pr","es","us")]:
+              try:
+                  for c in parse(get(f"{BASE}/countries/{cc}.m3u")): agregar(c, cc)
+              except Exception as e:
+                  print("No se pudo bajar", cc, e)
+          filas.sort(key=lambda r: (r[1], r[0].lower()))
+
+          wb = Workbook(); ws = wb.active; ws.title = "Canales"
+          F = lambda **k: Font(name="Arial", size=10, **k)
+          ws.append(["Canal", "País", "Categoría", "Español", "Programación", "Marca", "Enlace del logo", "Enlace del canal"])
+          for r in filas: ws.append(r)
+          last = ws.max_row
+          thin = Side(style="thin", color="D9D9D9")
+          for c in ws[1]:
+              c.font = F(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F3864")
+              c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+          ws.row_dimensions[1].height = 32
+          for row in ws.iter_rows(min_row=2, max_row=last):
+              for c in row:
+                  c.font = F(); c.border = Border(bottom=thin)
+                  c.alignment = Alignment(vertical="center", horizontal="center" if c.column in (4, 5, 6) else None)
+          for col, w in zip("ABCDEFGH", [30, 18, 22, 10, 14, 12, 40, 60]): ws.column_dimensions[col].width = w
+          ws.freeze_panes = "B2"; ws.auto_filter.ref = f"A1:H{last}"
+          colores = {"Verde":"C6EFCE","Amarillo":"FFEB9C","Rojo":"FFC7CE","Azul":"BDD7EE","Naranja":"F8CBAD","Morado":"E1D0F0","Gris":"D9D9D9"}
+          dv = DataValidation(type="list", formula1='"' + ",".join(colores) + '"', allow_blank=True, showErrorMessage=False)
+          ws.add_data_validation(dv); dv.add(f"F2:F{last}")
+          for n, h in colores.items():
+              f = PatternFill("solid", bgColor=h, fgColor=h)
+              for rng in (f"A2:A{last}", f"F2:F{last}"):
+                  ws.conditional_formatting.add(rng, FormulaRule(formula=[f'$F2="{n}"'], fill=f))
+          lg = wb.create_sheet("Leyenda")
+          lg.column_dimensions["A"].width = 24; lg.column_dimensions["B"].width = 95
+          for a, b in [("Filtrar por español", "Flecha ▾ de la columna D → solo «Sí»."),
+            ("Con programación", "Flecha ▾ de la columna E → «Sí» deja los canales que tienen guía 🗓."),
+            ("Marcar con color", "Columna F: elige un color de la lista; se pinta la celda y el nombre del canal."),
+            ("Filtrar por color", "Flecha ▾ de la columna F → elige el color. Los filtros se pueden combinar."),
+            ("Logo", "Columna G: enlace de la imagen del canal, tomado de la lista (puede estar vacío)."),
+            ("Español", "Sí si el canal está en la lista de español o es de un país hispanohablante (EE. UU. no se asume).")]:
+              lg.append([a, b])
+          for row in lg.iter_rows():
+              for c in row: c.font = F(bold=(c.column == 1)); c.alignment = Alignment(wrap_text=True, vertical="top")
+          wb.save("Canales_Todos.xlsx")
+          print("Canales:", len(filas), "| con logo:", sum(1 for r in filas if r[6]), "| español:", sum(1 for r in filas if r[3] == "Sí"), "| con guía:", sum(1 for r in filas if r[4] == "Sí"))
+      - name: Publicar en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: canales-latest
+          name: Lista de canales (Excel)
+          files: Canales_Todos.xlsx
